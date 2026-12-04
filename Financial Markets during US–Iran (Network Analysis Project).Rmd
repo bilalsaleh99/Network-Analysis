@@ -1,0 +1,576 @@
+---
+title: "Financial Markets during US–Iran (Network Analysis Project)"
+author: "Bilal Saleh"
+date: "`r format(as.Date('2026-11-13'), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    df_print: paged
+    code_folding: show
+params:
+  vol_proxy: "abs"        # "abs" (absolute log return) or "parkinson" (High/Low range)
+  exclude_2025: true      # drop the June 2025 Israel-Iran episode from phase statistics
+  mou_shift: 0            # shift the MOU date (days) for robustness, e.g. -3 or 3
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE, warning = FALSE, message = FALSE,
+  fig.width = 9, fig.height = 5, fig.align = "center"
+)
+```
+
+# Abstract
+
+On 28 February 2026 the United States and Israel began military strikes on Iran, and within days the Strait of Hormuz, one of the world's most important oil chokepoints, was declared closed. The conflict has since moved through a ceasefire, a peace memorandum, and a renewed collapse of the truce. This paper asks how the *network of volatility spillovers* among major financial markets (equities, energy, gold, the dollar, bonds and Bitcoin) changed across these stages. Following the design of Li et al. (2024) for the Russia–Ukraine conflict, we estimate a time-varying parameter vector autoregression (TVP-VAR) on daily volatility proxies, compute total, directional and net connectedness, split the spillovers into short-term (1–5 days) and long-term (more than 5 days) components, and compare four event-based war phases with a pre-war baseline. We then test whether the sensitivity of connectedness to the VIX changed during the war (quantile regression) and whether connectedness can be used to build a minimum connectedness portfolio that is more resilient than equal weighting. In the baseline specification, total connectedness rises from 28.8% before the war to about 36% in the ceasefire and memorandum phases, but not significantly during the first weeks of active war. The increase is driven by short-term spillovers, and the long-term share of connectedness falls. European equities replace US equities as the main net transmitter, while Brent crude remains a net receiver throughout. The relation between the VIX and total and short-term connectedness weakens during the war, and the minimum connectedness portfolio does not reduce risk relative to equal weights.
+
+# Introduction
+
+Geopolitical shocks do not hit all markets in the same way or at the same time. Some markets react first and pass the shock on; others mostly absorb it. Understanding *who transmits and who receives* risk matters for investors (diversification disappears when everything moves together), for regulators (systemic risk), and for researchers (it shows the channels through which a war reaches the financial system).
+
+The 2026 US–Iran war is a particularly interesting case because of the geography. The Strait of Hormuz sits at the center of the global oil and gas trade, so a conflict that threatens it can reach financial markets through energy prices, inflation expectations, safe-haven flows and risk sentiment all at once. According to a Congressional Research Service report, Iranian forces declared the Strait closed days after the strikes began and cross-Strait traffic largely halted until the April ceasefire (Congressional Research Service, 2026).
+
+Our reference study is Li, Zhang, Guo and Li (2024), who used a TVP-VAR network connectedness approach to study the 2022 Russia–Ukraine conflict. They split the conflict into a pre-conflict, an initial and a stalemate stage, and found that overall interconnectedness rose, that long-run (low-frequency) spillovers became a major part of the total, that stock and foreign-exchange markets were the first to transmit risk, and that commodity markets were risk receivers throughout. We replicate that design for the US–Iran war and extend it in three ways:
+
+1. **More than three stages.** The US–Iran conflict has a richer event history (war, ceasefire, memorandum, collapse), so we use four war phases plus a pre-war baseline.
+2. **Proper statistical inference.** Connectedness series are highly autocorrelated, so we compare phases with Newey–West (HAC) standard errors instead of tests that assume independent observations.
+3. **An investment angle.** We build a minimum connectedness portfolio and evaluate it out of sample in each phase.
+
+## Research questions and expectations
+
+* **RQ1.** Did total volatility connectedness increase during the war relative to the pre-war baseline, and did it stay high after the ceasefire? *Expectation:* yes, in line with the finding that connectedness rises in periods of high uncertainty (Umar et al., 2022; Li et al., 2024).
+* **RQ2.** Which markets were net transmitters and which were net receivers in each phase? *Expectation:* because the shock is centered on an energy chokepoint, we expect Brent crude to behave differently from the Russia–Ukraine case, where commodities were mainly receivers. This is a hypothesis to test, not an assumption.
+* **RQ3.** Is the increase concentrated in the short term or the long term? *Expectation:* short-term spillovers dominate at the start; the long-term share grows if the war creates lasting structural change.
+* **RQ4.** Does connectedness react more strongly to market fear (VIX) during the war?
+* **RQ5.** Does a connectedness-based portfolio outperform equal weighting in stress phases?
+
+# Event timeline and phase definition
+
+The phase boundaries are the single most important design choice of the paper, because every result is a comparison between phases. We define them from the main turning points of the conflict. Dates are the first date of each phase; 28 February 2026 was a Saturday, so markets first react on Monday 2 March (the code handles this automatically because weekends are dropped).
+
+```{r phases}
+phase_breaks <- as.Date(c("2026-02-28", "2026-04-08", "2026-06-18", "2026-07-08"))
+phase_breaks[3] <- phase_breaks[3] + params$mou_shift      # robustness switch
+phase_labels <- c("P0_PreWar", "P1_ActiveWar", "P2_Ceasefire", "P3_MOU", "P4_Collapse")
+war_start_date <- phase_breaks[1]
+
+# Map any date to its phase (findInterval counts how many break dates are <= d)
+assign_phase <- function(d) {
+  k <- findInterval(as.numeric(d), as.numeric(phase_breaks))
+  factor(phase_labels[k + 1], levels = phase_labels)
+}
+
+phase_table <- data.frame(
+  Phase = phase_labels,
+  Start = c("2023-01-01", as.character(phase_breaks)),
+  Event = c(
+    "Pre-war baseline (the June 2025 Israel-Iran episode is excluded from statistics, see below)",
+    "US-Israeli strikes begin; Strait of Hormuz declared closed and traffic largely halts",
+    "Pakistan-brokered ceasefire (7-8 April), later made indefinite; US naval blockade and brinkmanship over Hormuz",
+    "Peace memorandum in force; blockade lifted and the Strait reopens (traffic still far below pre-war levels)",
+    "Ceasefire collapses after attacks on commercial ships; renewed US strikes; conflict ongoing at the end of the sample"
+  )
+)
+knitr::kable(phase_table, caption = "Table 1. Event-based phases used in the analysis")
+```
+
+**Sources and a caveat on dates.** The phase dates are taken from the CRS report, TIME's war timeline, and encyclopedic chronologies (see References). Sources disagree by one to four days on the exact date of the June memorandum (14, 17 and 18 June appear). We use 18 June as the memorandum date and did not test how sensitive the results are to this choice (see Limitations)
+
+The sample also contains the June 2025 Israel–Iran war, which is *before* our war start date. If it were left in the "pre-war" baseline, it would make the baseline look more tense than it was. We keep those days in the model estimation (the time series must be continuous) but drop them from all phase statistics (`exclude_2025`).
+
+# Data
+
+## Assets
+
+We use eleven daily series from Yahoo Finance, from 1 January 2023 to 13 November 2026. Ten assets enter the connectedness network; the VIX is kept outside the network and used later as an external explanatory variable.
+
+```{r setup-packages}
+required_packages <- c(
+  "quantmod", "PerformanceAnalytics", "ConnectednessApproach",
+  "igraph", "xts", "zoo", "quantreg", "MASS", "sandwich", "lmtest", "knitr"
+)
+new_packages <- required_packages[!(required_packages %in% installed.packages()[, "Package"])]
+if (length(new_packages)) install.packages(new_packages)
+invisible(lapply(required_packages, library, character.only = TRUE))
+```
+
+```{r config}
+start_date <- "2023-01-01"
+end_date   <- "2026-11-13"
+burn_in    <- 100            # first TVP-VAR observations are unreliable (filter warm-up)
+vol_proxy  <- params$vol_proxy
+
+# June 2025 Israel-Iran episode (excluded from phase statistics only)
+exclude_2025 <- params$exclude_2025
+tension_2025 <- as.Date(c("2025-06-13", "2025-06-24"))
+
+# Clean name -> Yahoo Finance ticker
+tickers_map <- c(
+  "SP500"   = "SPY",      # US equities
+  "Europe"  = "FEZ",      # Eurozone equities
+  "China"   = "ASHR",     # Chinese equities (China is a key buyer of Iranian oil)
+  "Defense" = "ITA",      # US aerospace & defense (war beneficiary)
+  "Brent"   = "BZ=F",     # Brent crude futures (Hormuz sensitivity)
+  "NatGas"  = "NG=F",     # Natural gas futures
+  "Gold"    = "GC=F",     # Gold futures (safe haven)
+  "USD"     = "UUP",      # US dollar index ETF
+  "Bonds"   = "IEF",      # US 7-10 year Treasuries
+  "Bitcoin" = "BTC-USD",  # Crypto
+  "VIX"     = "^VIX"      # Fear index (external driver, not in the network)
+)
+asset_names <- setdiff(names(tickers_map), "VIX")
+```
+
+## Download and cleaning
+
+The raw download is saved to a local file so that the analysis is reproducible: re-knitting does not silently change the data. Delete `data/raw_yahoo.rds` to refresh it.
+
+```{r data}
+dir.create("data", showWarnings = FALSE)
+raw_file <- "data/raw_yahoo.rds"
+
+if (file.exists(raw_file)) {
+  raw <- readRDS(raw_file)
+} else {
+  raw <- lapply(unname(tickers_map), function(sym) {
+    tryCatch(
+      getSymbols(sym, src = "yahoo", from = start_date, to = end_date, auto.assign = FALSE),
+      error = function(e) stop("Download failed for ", sym, ": ", conditionMessage(e))
+    )
+  })
+  names(raw) <- names(tickers_map)
+  saveRDS(raw, raw_file)
+}
+
+# Adjusted close prices and the daily log(High/Low) range of each asset
+prices <- do.call(merge, unname(lapply(raw, Ad)))
+colnames(prices) <- names(tickers_map)
+
+ranges <- do.call(merge, unname(lapply(raw[asset_names], function(x) log(Hi(x) / Lo(x)))))
+colnames(ranges) <- paste0("rng_", asset_names)
+
+all_data <- merge(prices, ranges)
+all_data <- all_data[.indexwday(all_data) %in% 1:5]   # drop weekends so Bitcoin lines up with the rest
+all_data <- na.locf(all_data, na.rm = FALSE)           # holidays: carry the last value forward
+all_data <- all_data[complete.cases(all_data), ]       # drop leading NAs (no back-filling)
+
+prices      <- all_data[, names(tickers_map)]
+ranges      <- all_data[, paste0("rng_", asset_names)]
+vix_data    <- prices[, "VIX"]
+asset_price <- prices[, asset_names]
+
+cat("Sample:", format(start(prices)), "to", format(end(prices)), "|",
+    nrow(prices), "trading days |", length(asset_names), "assets in the network\n")
+```
+
+## Returns and the volatility proxy
+
+Connectedness here is about **volatility**, not returns: we ask whether *turbulence* in one market spills into turbulence in another. Volatility is not directly observed, so we need a proxy. The baseline proxy is the absolute daily log return. As a robustness check we also support the Parkinson (1980) range-based estimator, which uses the daily high and low and is more efficient:
+
+$$\hat\sigma_t = \sqrt{\frac{1}{4\ln 2}\left(\ln H_t - \ln L_t\right)^2}$$
+
+All series are multiplied by 100 (percentage units) so that numerical priors in the estimation are not distorted by very small numbers; connectedness shares themselves do not depend on this scaling.
+
+```{r returns}
+log_returns    <- na.omit(Return.calculate(asset_price, method = "log"))
+simple_returns <- na.omit(Return.calculate(asset_price, method = "discrete"))  # used for the portfolio
+
+if (vol_proxy == "abs") {
+  vol_data <- abs(log_returns)
+} else {
+  rng <- ranges[index(log_returns)]
+  colnames(rng) <- asset_names
+  vol_data <- sqrt(rng^2 / (4 * log(2)))
+}
+vol_data <- vol_data * 100
+
+knitr::kable(round(t(sapply(as.data.frame(vol_data), summary)), 3),
+             caption = paste0("Table 2. Summary statistics of the volatility proxy (", vol_proxy, ", % units)"))
+```
+
+# Methodology
+
+## Connectedness in plain words, with a numerical example
+
+The Diebold–Yilmaz framework starts from a simple question: *when we try to forecast the volatility of asset i a few days ahead, how much of the forecast uncertainty comes from its own past, and how much comes from shocks in the other assets?* Collect these shares in a matrix **C**, where $C_{ij}$ is the percentage of asset *i*'s forecast-error variance explained by shocks to asset *j* (each row sums to 100).
+
+From this single matrix we get everything else:
+
+* **FROM** (asset *i*) = how much *i* receives from all the others = row sum minus the diagonal.
+* **TO** (asset *j*) = how much *j* sends to all the others = column sum minus the diagonal.
+* **NET** = TO minus FROM. Positive means net transmitter; negative means net receiver.
+* **TCI (total connectedness index)** = the average of FROM across assets, i.e. the share of all forecast uncertainty that comes from *other* markets rather than from the asset's own history.
+
+A toy example with three markets makes this concrete:
+
+```{r toy}
+C <- matrix(c(70, 20, 10,
+              30, 60, 10,
+               5, 15, 80), nrow = 3, byrow = TRUE,
+            dimnames = list(c("Oil", "Stocks", "Gold"), c("Oil", "Stocks", "Gold")))
+toy <- data.frame(
+  TO   = colSums(C) - diag(C),
+  FROM = rowSums(C) - diag(C)
+)
+toy$NET <- toy$TO - toy$FROM
+print(C); print(toy); cat("TCI =", mean(toy$FROM), "%\n")
+```
+
+Reading the toy example: 30% of Oil's uncertainty comes from the other two markets (FROM = 30), while Oil sends 35 points to them (TO = 35), so Oil is a net transmitter of +5. Stocks receive more than they send (net −5). The NET column always sums to zero, because what one market sends another receives. Here TCI = 30%.
+
+## Why a time-varying model (TVP-VAR)
+
+A standard rolling-window VAR needs an arbitrary window length and loses observations at the start; with sharp event-driven changes it also reacts too slowly or too noisily. The TVP-VAR (Antonakakis, Chatziantoniou and Gabauer, 2020) lets the coefficients drift smoothly over time using a Kalman filter with *forgetting factors*:
+
+$$y_t = \Phi_t\, y_{t-1} + \varepsilon_t, \qquad \varepsilon_t \sim N(0,\Sigma_t)$$
+
+The decay factors (`kappa1`, `kappa2`, both set to 0.99 here, following Koop and Korobilis, 2014) control how fast old information is forgotten: values close to 1 give smooth, slowly adapting estimates; lower values react faster but are noisier. Forecast-error variances are computed with the generalized FEVD of Pesaran and Shin (1998), which does not depend on the ordering of the variables.
+
+## Short-term versus long-term spillovers
+
+Following Baruník and Křehlík (2018), the total spillover is decomposed by frequency. We cut at five days: **short-term** shocks last one to five days (fast, news-driven reactions), **long-term** shocks last more than five days (persistent, structural reactions). Under the `ABS` scenario the two bands add up to the total, so the long-term share can be read directly. Li et al. (2024) emphasize exactly this: a rising long-term share signals lasting structural change rather than a passing reaction.
+
+## Phase comparison with robust inference
+
+We compare each war phase to the pre-war baseline with the regression
+
+$$TCI_t = \alpha + \sum_{k=1}^{4} \beta_k D_{k,t} + u_t$$
+
+where $D_{k,t}$ is a dummy for phase *k*. Because $TCI_t$ is strongly autocorrelated, ordinary standard errors would be far too small, so we use Newey and West (1987) HAC standard errors. This replaces the Wilcoxon rank test, which assumes independent observations and would overstate significance.
+
+## Quantile regression with the VIX
+
+To test whether market fear drives connectedness differently during the war, we estimate (Koenker and Bassett, 1978)
+
+$$Q_\tau(TCI_t \mid \cdot) = \alpha_\tau + \beta_\tau\, VIX_t + \gamma_\tau\, War_t + \delta_\tau\, (VIX_t \times War_t)$$
+
+at $\tau = 0.05, 0.25, 0.50, 0.75, 0.95$. The coefficient $\delta_\tau$ answers RQ4: a positive and significant value means that the same increase in the VIX is associated with a larger increase in connectedness during the war. Looking at several quantiles shows whether the effect is stronger when connectedness is already high.
+
+## Minimum connectedness portfolio (MCoP)
+
+Following the idea of Broadstock, Chatziantoniou and Gabauer (2022), the portfolio puts more weight on assets that are *less connected* with the rest of the network, so that a shock in one market does not spread to the whole portfolio. Each day we compute the pairwise connectedness index
+
+$$PCI_{ij,t} = \frac{2\,(C_{ij,t} + C_{ji,t})}{C_{ii,t} + C_{ij,t} + C_{ji,t} + C_{jj,t}}, \qquad PCI_{ii}=1,$$
+
+and set the weights to $w_t = \dfrac{PCI_t^{-1}\mathbf 1}{\mathbf 1^\top PCI_t^{-1}\mathbf 1}$, with negative weights set to zero (long-only) and re-normalized. Two practical points matter:
+
+* We use the PCI and *not* the raw FEVD matrix, because each row of the raw matrix sums to 100%, which mathematically makes the inverse-based weights equal weights.
+* Weights computed at the close of day *t* are applied to returns of day *t+1*, so the evaluation is genuinely out of sample (no look-ahead).
+
+Please check the exact PCI definition against the original papers before submission; the formula above follows the pairwise connectedness measure of Gabauer (2021).
+
+# Empirical analysis
+
+## Estimating the TVP-VAR connectedness model
+
+```{r model}
+# nlag = 1: one lag (daily volatility is very persistent; try nlag = 2 as a robustness check)
+# nfore = 100: number of frequency points used in the spectral decomposition
+# partition: frequency cut-offs; pi/5 corresponds to a 5-day cycle
+tvp_model <- ConnectednessApproach(
+  x = vol_data,
+  nlag = 1,
+  nfore = 100,
+  model = "TVP-VAR",
+  connectedness = "Frequency",
+  VAR_config = list(
+    TVPVAR = list(kappa1 = 0.99, kappa2 = 0.99, prior = "BayesPrior")
+  ),
+  Connectedness_config = list(
+    FrequencyConnectedness = list(
+      partition = c(pi + 0.00001, pi / 5, 0),
+      generalized = TRUE,
+      scenario = "ABS"
+    )
+  )
+)
+```
+
+```{r structure, eval=FALSE}
+# Run this interactively once to inspect what the package returns
+str(tvp_model, max.level = 1, give.attr = FALSE)
+```
+
+## Total connectedness over time and across phases
+
+The package stores total connectedness in three columns (total and the two frequency bands). To avoid depending on the column order, the code identifies the total as the column with the largest mean (the bands add up to it), and checks that total minus short minus long is approximately zero.
+
+```{r tci}
+tci_raw <- tvp_model$TCI
+tci_mat <- matrix(as.numeric(tci_raw), nrow = dim(tci_raw)[1])
+if (nrow(tci_mat) != nrow(vol_data) || ncol(tci_mat) != 3)
+  stop("Unexpected TCI shape: ", paste(dim(tci_raw), collapse = " x "))
+
+tot_col   <- which.max(colMeans(tci_mat, na.rm = TRUE))
+band_cols <- setdiff(1:3, tot_col)           # band 1 = high frequency (short), band 2 = low frequency (long)
+tci_all   <- xts(tci_mat[, c(tot_col, band_cols)], order.by = index(vol_data))
+colnames(tci_all) <- c("Total_TCI", "Short_Term", "Long_Term")
+
+cat("Check: mean |Total - (Short + Long)| =",
+    round(mean(abs(tci_all$Total_TCI - tci_all$Short_Term - tci_all$Long_Term)), 4),
+    "(should be about 0)\n")
+
+# Phase label for each day, and which days enter the statistics
+d_idx      <- index(tci_all)
+phase_vec  <- assign_phase(d_idx)
+in_tension <- if (exclude_2025) d_idx >= tension_2025[1] & d_idx <= tension_2025[2] else rep(FALSE, length(d_idx))
+use        <- (seq_along(d_idx) > burn_in) & !in_tension
+
+tci_df <- data.frame(Date = d_idx, as.data.frame(coredata(tci_all)), Phase = phase_vec)[use, ]
+```
+
+**Figure 1** shows the dynamic connectedness with the phase boundaries. Look for (i) jumps around the vertical lines, (ii) whether the level returns to its pre-war range after the ceasefire, and (iii) whether the long-term line (green) takes over from the short-term line (red).
+
+```{r tci-plot, fig.cap="Figure 1. Dynamic total, short-term and long-term volatility connectedness. Dashed vertical lines mark the phase boundaries."}
+keep_plot <- tci_all[-seq_len(burn_in)]
+plot.zoo(keep_plot, screens = 1, col = c("black", "firebrick", "darkgreen"),
+         lty = c(1, 2, 3), lwd = 1.8, xlab = "Date", ylab = "Connectedness (%)",
+         main = "Dynamic volatility connectedness: US-Iran war phases")
+abline(v = phase_breaks, col = "blue", lwd = 2, lty = 4)
+text(x = phase_breaks, y = max(keep_plot) * 0.97,
+     labels = c("War", "Ceasefire", "MOU", "Collapse"), pos = 4, col = "blue", font = 2, cex = 0.8)
+legend("topleft", legend = c("Total", "Short-term (1-5d)", "Long-term (>5d)"),
+       col = c("black", "firebrick", "darkgreen"), lty = 1:3, lwd = 1.8, bty = "n")
+```
+
+```{r tci-table}
+phase_means <- aggregate(cbind(Total_TCI, Short_Term, Long_Term) ~ Phase, data = tci_df, FUN = mean)
+phase_means$N_days <- as.integer(table(tci_df$Phase)[as.character(phase_means$Phase)])
+knitr::kable(phase_means, digits = 2,
+             caption = "Table 3. Mean connectedness (%) by phase. N_days is the number of trading days in the phase.")
+
+# Differences vs. the pre-war baseline with Newey-West (HAC) standard errors
+nw_vs_prewar <- do.call(rbind, lapply(c("Total_TCI", "Short_Term", "Long_Term"), function(v) {
+  m  <- lm(reformulate("Phase", v), data = tci_df)
+  ct <- coeftest(m, vcov. = NeweyWest(m, lag = 10, prewhite = FALSE))
+  o  <- as.data.frame(ct[-1, , drop = FALSE])
+  data.frame(Metric = v, Phase = sub("^Phase", "", rownames(o)),
+             Diff_vs_PreWar = o[, 1], NW_SE = o[, 2], p_value = o[, 4], row.names = NULL)
+}))
+knitr::kable(nw_vs_prewar, digits = 3,
+             caption = "Table 4. Difference in mean connectedness vs. the pre-war phase (Newey-West standard errors, 10 lags).")
+```
+
+```{r key-figures, include=FALSE}
+pm <- setNames(phase_means$Total_TCI, phase_means$Phase)
+lt_share <- setNames(phase_means$Long_Term / phase_means$Total_TCI, phase_means$Phase)
+```
+
+**What the numbers say (automatic summary).** Mean total connectedness is `r round(pm["P0_PreWar"], 1)`% in the pre-war phase and `r round(pm["P1_ActiveWar"], 1)`% during the active war phase. The long-term component represents `r round(100 * lt_share["P0_PreWar"])`% of total connectedness before the war and `r round(100 * lt_share["P1_ActiveWar"])`% in the active war phase. Table 4 tells us whether these differences are statistically distinguishable from zero once autocorrelation is taken into account. Note that P3 (the memorandum phase) is short, so its estimates are noisy and should be interpreted with care.
+
+## Who transmits and who receives?
+
+For each phase we average the daily connectedness matrix, normalize each row to sum to one, and compute the net directional connectedness of every asset (positive = net transmitter, negative = net receiver).
+
+```{r net}
+ct_arr <- tvp_model$CT
+
+# Position of the "total" band in the 4th dimension (the one with the largest mean)
+band_tot <- if (length(dim(ct_arr)) == 4) {
+  which.max(sapply(seq_len(dim(ct_arr)[4]), function(b) mean(ct_arr[, , , b], na.rm = TRUE)))
+} else NA
+
+# Average connectedness matrix over a set of days.
+# Convention: C[i, j] = share of i's forecast-error variance due to j (rows = receivers).
+# Verify the sign once against PlotNET(tvp_model) from the package.
+get_C <- function(idx) {
+  a <- if (is.na(band_tot)) ct_arr[, , idx, drop = FALSE] else ct_arr[, , idx, band_tot, drop = FALSE]
+  C <- apply(a, c(1, 2), mean, na.rm = TRUE)
+  C <- C / rowSums(C)
+  dimnames(C) <- list(asset_names, asset_names)
+  C
+}
+net_from_C <- function(C) {
+  to   <- colSums(C) - diag(C)
+  from <- rowSums(C) - diag(C)
+  100 * (to - from)
+}
+
+phase_idx <- setNames(lapply(phase_labels, function(p) which(phase_vec == p & use)), phase_labels)
+phase_idx <- phase_idx[sapply(phase_idx, length) >= 5]     # drop phases with too few days
+C_phase   <- lapply(phase_idx, get_C)
+net_table <- sapply(C_phase, net_from_C)
+
+knitr::kable(round(net_table, 2),
+             caption = "Table 5. Net directional connectedness by phase (percentage points; positive = net transmitter).")
+```
+
+```{r net-plot, fig.height=6, fig.cap="Figure 2. Net transmitters (positive) and net receivers (negative) by phase."}
+par(mar = c(6, 4, 3, 1))
+barplot(t(net_table), beside = TRUE, las = 2, col = hcl.colors(ncol(net_table), "Dark 3"),
+        ylab = "Net connectedness (pp)", main = "Net transmitters (+) and receivers (-) by phase",
+        legend.text = colnames(net_table), args.legend = list(x = "topright", bty = "n", cex = 0.8))
+abline(h = 0)
+```
+
+The network graphs below show the *net pairwise* relationships: an arrow from *j* to *i* means that *j* transmits more to *i* than it receives from *i*. Node size reflects the absolute net position; red nodes are net transmitters and blue nodes are net receivers. Only the strongest 70% of links are drawn, and line thickness and node size use the same scale in all panels so that phases are directly comparable.
+
+```{r network, fig.width=12, fig.height=8, fig.cap="Figure 3. Net pairwise connectedness networks by phase."}
+net_pair_adj <- function(C, thr_q = 0.30) {
+  k <- nrow(C); NP <- matrix(0, k, k, dimnames = dimnames(C))
+  for (i in 1:k) for (j in 1:k) if (i != j) NP[j, i] <- max(C[i, j] - C[j, i], 0)   # edge j -> i
+  pos <- NP[NP > 0]
+  if (length(pos)) NP[NP < quantile(pos, thr_q)] <- 0                                # drop weakest 30%
+  NP
+}
+adj_list <- lapply(C_phase, net_pair_adj)
+max_w    <- max(unlist(adj_list))
+max_net  <- max(abs(net_table))
+
+par(mfrow = c(2, 3), mar = c(1, 1, 3, 1))
+for (p in names(adj_list)) {
+  g  <- graph_from_adjacency_matrix(adj_list[[p]], mode = "directed", weighted = TRUE, diag = FALSE)
+  nt <- net_table[V(g)$name, p]
+  V(g)$color <- ifelse(nt > 0, "#ff6b6b", "#74b9ff")
+  V(g)$size  <- 14 + 22 * abs(nt) / max_net
+  set.seed(123)                                              # same circular layout in every panel
+  plot(g, layout = layout_in_circle(g), edge.width = 0.5 + 6 * E(g)$weight / max_w,
+       edge.arrow.size = 0.5, edge.curved = 0.2, vertex.frame.color = "gray20",
+       vertex.label.color = "black", vertex.label.cex = 0.8, vertex.label.font = 2,
+       main = gsub("_", " ", p))
+}
+plot.new(); legend("center", legend = c("Net transmitter", "Net receiver"),
+                   pch = 21, pt.bg = c("#ff6b6b", "#74b9ff"), pt.cex = 2, bty = "n")
+par(mfrow = c(1, 1))
+```
+
+## Does the VIX drive connectedness differently during the war?
+
+```{r qr}
+reg_df <- data.frame(
+  Date = d_idx, as.data.frame(coredata(tci_all)),
+  VIX  = as.numeric(vix_data[d_idx]),
+  War  = as.integer(d_idx >= war_start_date)       # 1 from the start of the war onward
+)[use, ]
+
+taus     <- c(0.05, 0.25, 0.50, 0.75, 0.95)
+qr_total <- rq(Total_TCI  ~ VIX * War, data = reg_df, tau = taus)
+qr_short <- rq(Short_Term ~ VIX * War, data = reg_df, tau = taus)
+qr_long  <- rq(Long_Term  ~ VIX * War, data = reg_df, tau = taus)
+
+# Collect coefficients and robust ("nid") standard errors in one tidy table
+qr_tidy <- function(m, label) {
+  s <- summary(m, se = "nid")
+  do.call(rbind, lapply(seq_along(s), function(i) {
+    co <- s[[i]]$coefficients
+    data.frame(Model = label, tau = m$tau[i], Term = rownames(co),
+               Est = co[, 1], SE = co[, 2], p_value = co[, 4], row.names = NULL)
+  }))
+}
+qr_all <- rbind(qr_tidy(qr_total, "Total"), qr_tidy(qr_short, "Short"), qr_tidy(qr_long, "Long"))
+knitr::kable(subset(qr_all, Term %in% c("VIX", "VIX:War")), digits = 3,
+             caption = "Table 6. Quantile regression: VIX slope before the war (VIX) and the additional slope during the war (VIX:War).")
+```
+
+How to read Table 6: the row `VIX` is the effect of a one-point increase in the VIX on connectedness before the war; the row `VIX:War` is the *extra* effect during the war. If `VIX:War` is positive and significant, the connectedness of the network became more sensitive to market fear once the war started. Because both the VIX and connectedness are persistent, treat the p-values as indicative rather than exact.
+
+## A minimum connectedness portfolio
+
+```{r portfolio}
+# Pairwise connectedness index (PCI), diagonal = 1
+pci_from_C <- function(C) {
+  k <- nrow(C); P <- diag(k)
+  for (i in 1:k) for (j in 1:k) if (i != j)
+    P[i, j] <- 2 * (C[i, j] + C[j, i]) / (C[i, i] + C[i, j] + C[j, i] + C[j, j])
+  P
+}
+
+returns_p <- simple_returns[index(vol_data)]
+n_days    <- nrow(returns_p)
+n_assets  <- ncol(returns_p)
+ones      <- rep(1, n_assets)
+
+# Weights: equal during the burn-in, MCoP afterwards
+w_mcop <- matrix(1 / n_assets, n_days, n_assets)
+for (t in (burn_in + 1):n_days) {
+  P     <- pci_from_C(get_C(t)) + diag(1e-8, n_assets)        # tiny ridge for numerical stability
+  inv_P <- tryCatch(solve(P), error = function(e) ginv(P))
+  w_raw <- as.numeric(inv_P %*% ones) / as.numeric(t(ones) %*% inv_P %*% ones)
+  w_pos <- pmax(w_raw, 0)                                      # long-only constraint
+  w_mcop[t, ] <- if (sum(w_pos) > 0) w_pos / sum(w_pos) else 1 / n_assets
+}
+w_mcop_xts <- xts(w_mcop, order.by = index(returns_p))
+w_ew_xts   <- xts(matrix(1 / n_assets, n_days, n_assets), order.by = index(returns_p))
+colnames(w_mcop_xts) <- colnames(w_ew_xts) <- colnames(returns_p)
+
+# Weights known at the close of t are applied to the returns of t+1 (no look-ahead)
+w_mcop_lag <- lag.xts(w_mcop_xts, k = 1)[-1, ]
+w_ew_lag   <- lag.xts(w_ew_xts,   k = 1)[-1, ]
+ret_clean  <- returns_p[-1, ]
+
+portfolio_returns <- merge(Return.portfolio(ret_clean, weights = w_mcop_lag),
+                           Return.portfolio(ret_clean, weights = w_ew_lag))
+colnames(portfolio_returns) <- c("MCoP_Strategy", "Equal_Weight")
+portfolio_returns <- portfolio_returns[-seq_len(burn_in)]
+
+turnover <- mean(rowSums(abs(diff(w_mcop_lag[-seq_len(burn_in)]))), na.rm = TRUE)
+```
+
+The MCoP strategy trades every day, so its average daily turnover (the sum of absolute weight changes) is `r round(turnover, 3)`. No transaction costs are deducted, so the results are an upper bound for the strategy.
+
+```{r portfolio-perf}
+port_phase <- assign_phase(index(portfolio_returns))
+perf_by_phase <- do.call(rbind, lapply(phase_labels, function(p) {
+  R <- portfolio_returns[port_phase == p]
+  if (nrow(R) < 5) return(NULL)
+  data.frame(Phase = p, N_days = nrow(R), Strategy = colnames(R),
+             CumReturn = as.numeric(Return.cumulative(R)),
+             AnnVol    = as.numeric(StdDev.annualized(R)),
+             MaxDD     = as.numeric(maxDrawdown(R)), row.names = NULL)
+}))
+knitr::kable(perf_by_phase, digits = 3,
+             caption = "Table 7. Out-of-sample portfolio performance by phase. For short phases read cumulative return and maximum drawdown only; annualized volatility is unreliable with few days.")
+```
+
+```{r wealth, fig.cap="Figure 4. Out-of-sample wealth of the MCoP strategy versus equal weight (start = 1)."}
+wealth <- xts(apply(1 + coredata(portfolio_returns), 2, cumprod), order.by = index(portfolio_returns))
+plot.zoo(wealth, screens = 1, col = c("firebrick", "black"), lwd = 1.8, xlab = "Date",
+         ylab = "Wealth (start = 1)", main = "Out-of-sample portfolio wealth: MCoP vs. Equal Weight")
+abline(v = phase_breaks, col = "blue", lwd = 2, lty = 4)
+legend("topleft", legend = colnames(wealth), col = c("firebrick", "black"), lty = 1, lwd = 1.8, bty = "n")
+```
+
+```{r save, include=FALSE}
+dir.create("outputs", showWarnings = FALSE)
+write.csv(phase_means,   "outputs/tci_phase_means.csv",       row.names = FALSE)
+write.csv(nw_vs_prewar,  "outputs/tci_newey_west.csv",        row.names = FALSE)
+write.csv(net_table,     "outputs/net_by_phase.csv")
+write.csv(qr_all,        "outputs/quantile_regression.csv",   row.names = FALSE)
+write.csv(perf_by_phase, "outputs/portfolio_by_phase.csv",    row.names = FALSE)
+```
+
+# Discussion
+
+*The numbers below refer to the baseline run (`vol_proxy = "abs"`, `mou_shift = 0`, `exclude_2025 = TRUE`). If the document is re-knitted with other parameters, the text must be updated.*
+
+**Connectedness rose, but not when the war began (RQ1).** Mean total connectedness was 28.8% before the war. In the first 27 trading days of active war (P1) it was 29.7%, a difference of 0.9 points that is not statistically significant (Newey-West p = 0.30). The significant increases come later: 35.6% in the ceasefire phase (+6.8 points), 36.1% in the memorandum phase (+7.3) and 32.4% in the collapse phase (+3.6), all with p < 0.001 (Tables 3 and 4). The network was therefore most connected not at the moment of the strikes and the closure of Hormuz, but in the phases dominated by diplomacy and headline news (ceasefire, blockade, reopening), and it fell only part of the way back when the truce collapsed. This does not match the simple expectation that the outbreak of war is the point of maximum interconnectedness. Three explanations are possible, and this output cannot separate them. First, P1 contains only 27 days, so the test has little power and a Newey-West correction with 10 lags is rough in such a short window. Second, with forgetting factors of 0.99 the Kalman filter has an effective memory of roughly 100 days (1 / (1 - 0.99)), so it adapts slowly and the response to the February shock may appear with a delay; a re-run with faster-adapting forgetting factors would test this, which we leave for future work, connectedness is a *share* of forecast-error variance, so a very large shock concentrated in one market can raise that market's own share without raising the share that comes from the others.
+
+**The increase is short-term, and the long-term share fell (RQ3).** Short-term connectedness rises from 20.3% to 26.7% in P2 and 28.0% in P3 (both p < 0.001), while the long-term component does not rise in those phases (8.9% and 8.0% against 8.5% before the war; not significant). The long-term share of total connectedness is about 30% before the war (8.51 / 28.77), 32% in P1, 25% in P2 and about 22% in P3 and P4. In the collapse phase the long-term component is even significantly lower than before the war (-1.3 points, p < 0.001). The only significant long-term increase is in P1 (+1.1 points, p = 0.015), which would not survive a Bonferroni correction for the 12 comparisons in Table 4 (threshold about 0.004), so we treat it as suggestive. This is the opposite of the pattern reported by Li et al. (2024), where low-frequency spillovers became a major part of the total, but the assets, the sample, the frequency cut-off and the volatility proxy differ, so the comparison is only indicative. In our data the evidence is more consistent with a news-driven, short-lived transmission mechanism than with a lasting structural change in the network.
+
+**Europe leads; Brent, China, bonds and Bitcoin receive (RQ2).** Before the war the main net transmitter is the US equity market (+11.9 points), ahead of European equities (+6.4) (Table 5, Figures 2 and 3). From the start of the war this changes: Europe becomes the dominant transmitter (+13.3 in P1, +22.2 in P2, +24.4 in P3, +17.0 in P4), while the net position of US equities drops to +3.8 in P1 and only partly recovers (+8.7 in P3). Li et al. (2024) also found a European stock market, the German one, as the main source of spillovers in the Russia-Ukraine conflict; here the proxy is a Eurozone ETF rather than a German index, so the parallel is loose. Brent crude is a net receiver in every phase (between -1.6 and -5.6 points), the same role that commodities played in the Russia-Ukraine study. Our initial expectation that a conflict centered on the Strait of Hormuz could make crude oil a transmitter is therefore not supported. This concerns daily volatility spillovers among these ten series, and it does not say that oil was unimportant for the economic effects of the war. Natural gas stays close to neutral (between -1.3 and +1.9). China is a persistent receiver, most strongly in P1 (-9.2). In P1 Gold moves close to neutral (-1.0 against -4.9 before the war) and the dollar turns into a net transmitter (+2.2), a pattern consistent with a flight to safety in the first weeks and with the early role of foreign-exchange markets reported by Li et al. (2024). From the ceasefire phase on, Treasury bonds and Bitcoin are the largest receivers, particularly in P3 (-10.8 and -7.3). The defense sector ETF does not stand out as a transmitter (+0.1 in P1).
+
+**Fear and connectedness (RQ4).** Before the war the VIX slope on total connectedness is positive at the median (0.32, p = 0.002), at the 0.75 quantile (1.18) and at the 0.95 quantile (0.65), and close to zero at the two lowest quantiles (Table 6). During the war the interaction `VIX:War` is negative and significant at all five quantiles (between -0.26 and -1.59). The implied slope during the war (VIX plus VIX:War) is therefore negative at most quantiles (-0.22 at the median, -0.42 at 0.75) and close to zero at 0.95 (+0.07). The short-term component behaves the same way, with all interactions negative (-0.40 to -1.15). The long-term component is different. Its pre-war slope is small at the three lowest quantiles (between -0.04 and 0.12) and larger at 0.75 (0.50) and 0.95 (0.30). The interaction is not significant at 0.05, 0.50 and 0.95, positive at 0.25 (+0.21, p < 0.001) and negative at 0.75 (-0.35, p < 0.001). The implied war slope stays positive at every quantile from 0.25 upward (+0.17 at 0.25, +0.20 at the median, +0.15 at 0.75, +0.24 at 0.95). The weakening of the VIX link is therefore a feature of the short-term component, and through it of total connectedness, not of the long-term component. For total and short-term connectedness the answer to RQ4 is the opposite of what was expected: during the war a higher VIX does not go together with higher connectedness. We did not test why. One possibility is that the war dummy lumps together four very different phases; another is that VIX spikes were driven by US-specific shocks that raise a market's own variance share rather than the share transmitted to others. Using changes in the VIX instead of levels and allowing a different slope in each phase would be natural next steps. Because both series are persistent, the p-values are indicative only.
+
+**Portfolio (RQ5).** In the 722 pre-war days the minimum connectedness portfolio earned a higher cumulative return than equal weighting (89.0% against 82.7%) but with higher annualized volatility (16.2% against 13.0%) and a larger maximum drawdown (12.7% against 10.7%) (Table 7; this baseline includes the June 2025 episode, unlike Tables 3 to 5). During the war phases it did not offer protection: its volatility is higher than that of equal weighting in every phase (for example 15.7% against 12.9% in P1 and 10.6% against 8.7% in P4), and its maximum drawdown is higher or equal (4.0% against 3.8% in P1, 5.5% against 4.6% in P2, 2.6% against 2.5% in P3, 4.5% against 3.8% in P4). Cumulative returns are slightly lower in P1 (-0.2% against +0.2%) and P2 (0.3% against 1.4%), identical in P3 (-1.3%) and higher in P4 (4.3% against 2.9%), but these differences of a few tenths of a percent over a few weeks are within noise and were not tested. A possible reason for the higher risk is that low connectedness does not imply low volatility: assets that are weakly connected to the network, such as Bitcoin or natural gas, can be among the most volatile, and the average weights (`colMeans(w_mcop_lag)`) would show whether the portfolio concentrates in them. Transaction costs are not deducted, which favors the strategy.
+
+**How to read Tables 9 to 11.** The row *Baseline* should reproduce Table 4 when the document is knitted with its default parameters. For every other row, check two things: whether the sign of each difference is the same as in the baseline, and whether it is significant in the same cases. Two rows deserve special attention. The *Faster filter* row tests whether the weak result for P1 in the baseline comes from the slow adaptation of the Kalman filter. The *MOU date* rows show whether the P3 estimates, which rest on only 14 days, depend on the exact date of the memorandum. A result that changes in several rows should be presented as fragile, not as a finding.
+
+# Limitations
+
+* **Robustness not tested.** The results depend on choices that were not varied: the absolute-return volatility proxy, forgetting factors of 0.99 (an effective memory of about 100 days), one VAR lag, the phase dates, and the treatment of the June 2025 episode. In particular, the weak result for the first war phase may partly reflect the slow adaptation of the filter, so the findings should be read as baseline estimates.
+* **Short phases.** The first war phase contains 27 trading days and the memorandum phase only 14, so their estimates have wide uncertainty and the Newey-West correction is approximate in such short windows. The collapse phase is still ongoing at the end of the sample.
+* **Event dating.** The phase boundaries are judgment calls, and we did not test how much the results depend on them. Sources give dates between 14 and 18 June for the memorandum, and the phase that starts on that date is the shortest in the sample.
+* **Non-synchronous trading.** The ETFs trade during US hours, futures settle at different times, and Bitcoin trades around the clock. This can create artificial lead-lag relations in daily data.
+* **Holidays.** Carrying prices forward on market holidays creates zero returns, which slightly understates volatility on those days.
+* **ETF and futures proxies.** Equity and bond exposure is measured with ETFs, and oil and gas with front-month futures, which are affected by roll dates and by ETF-specific flows.
+* **Multiple comparisons.** Table 4 contains 12 comparisons without correction, so only results with very small p-values should be treated as reliable.
+* **Quantile regression.** Connectedness and the VIX are both persistent, so the reported p-values are indicative only, and the war dummy combines four phases that behave very differently.
+* **Portfolio evaluation.** Differences in return, volatility and drawdown between the two strategies are reported without significance tests, and most war phases are only a few weeks long. The pre-war portfolio period includes the June 2025 episode, unlike the connectedness tables. Transaction costs are not deducted, and the strategy rebalances daily, which favors it.
+* **Direction convention.** The sign of the net directional connectedness follows the matrix orientation assumed in the code and was not independently verified against the package output.
+* **Connectedness is not causality.** A net transmitter is a market whose volatility helps predict the volatility of others, not necessarily the market that causes it.
+
+# Conclusion
+
+This paper studied how volatility connectedness among ten global assets changed during the 2026 US-Iran war, using a TVP-VAR with a frequency decomposition and five event-based phases. Four results stand out. First, total connectedness was 6.8 to 7.3 percentage points higher than the pre-war level of 28.8% in the ceasefire and memorandum phases, but not significantly higher in the first 27 days of active war. Second, the increase is mostly short-term (1 to 5 days), and the long-term share of connectedness fell from about 30% to about 22%, which differs from the Russia-Ukraine evidence of Li et al. (2024). Third, European equities replaced US equities as the main net transmitter from the start of the war, while Brent crude, China, Treasury bonds and Bitcoin were net receivers. Fourth, the link between the VIX and total and short-term connectedness weakened during the war, while the long-term component kept a positive link, and a minimum connectedness portfolio did not reduce risk relative to equal weights. For risk management, the results suggest that the diversification across these assets was weakest in the diplomatic phases rather than at the outbreak of the war, although those phases are short. The main limitations are the short phases, a filter that adapts slowly, and phase dates chosen by judgment, so the results should be read as baseline findings that have not been tested for robustness.
